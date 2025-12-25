@@ -2,23 +2,81 @@ import pandas as pd
 import os
 from sqlalchemy import text
 from db_connection import get_engine
+from datetime import datetime
 
-# ==========================================================
-# CONFIG
-# ==========================================================
 SCHEMA_NAME = "dw"
 INPUT_FILE = "../source_data/order_history_kaggle_data.csv"
 STAGING_DIR = "../staging_data"
 engine = get_engine()
 
-# ==========================================================
-# ETL: ORDERS (TRANSACTION SOURCE)
-# ==========================================================
+def get_or_create_customer(customer_id, conn):
+    """Lấy customer_key hoặc tạo mới"""
+    if pd.isna(customer_id) or customer_id == 'nan':
+        return None
+        
+    result = conn.execute(text(f"""
+        SELECT customer_key FROM {SCHEMA_NAME}.dim_customer 
+        WHERE customer_id = :customer_id
+    """), {"customer_id": customer_id}).fetchone()
+    
+    if result:
+        return result[0]
+    
+    # Tạo customer mới
+    conn.execute(text(f"""
+        INSERT INTO {SCHEMA_NAME}.dim_customer 
+        (customer_id, customer_source, first_seen_date, last_updated, is_active)
+        VALUES (:customer_id, 'ORDER', :now, :now, TRUE)
+    """), {"customer_id": customer_id, "now": datetime.now()})
+    
+    result = conn.execute(text(f"""
+        SELECT customer_key FROM {SCHEMA_NAME}.dim_customer 
+        WHERE customer_id = :customer_id
+    """), {"customer_id": customer_id}).fetchone()
+    
+    return result[0]
+
+def get_or_create_time_key(order_placed_at, conn):
+    """Lấy time_key hoặc tạo mới"""
+    if pd.isna(order_placed_at):
+        return None
+    
+    # Kiểm tra đã tồn tại chưa
+    result = conn.execute(text(f"""
+        SELECT time_key FROM {SCHEMA_NAME}.dim_time 
+        WHERE order_placed_at = :ts
+    """), {"ts": order_placed_at}).fetchone()
+    
+    if result:
+        return result[0]
+    
+    # Tạo mới
+    dt = pd.to_datetime(order_placed_at)
+    conn.execute(text(f"""
+        INSERT INTO {SCHEMA_NAME}.dim_time 
+        (order_placed_at, date, time, day, month, year, weekday)
+        VALUES (:ts, :date, :time, :day, :month, :year, :weekday)
+    """), {
+        "ts": order_placed_at,
+        "date": dt.date(),
+        "time": dt.time(),
+        "day": dt.day,
+        "month": dt.month,
+        "year": dt.year,
+        "weekday": dt.strftime('%A')
+    })
+    
+    result = conn.execute(text(f"""
+        SELECT time_key FROM {SCHEMA_NAME}.dim_time 
+        WHERE order_placed_at = :ts
+    """), {"ts": order_placed_at}).fetchone()
+    
+    return result[0]
 
 def main():
     print("🚀 Starting ETL: Transaction Source (Orders)")
 
-    # 1️⃣ EXTRACT
+    # EXTRACT
     if not os.path.exists(INPUT_FILE):
         print(f"❌ File not found: {INPUT_FILE}")
         return
@@ -30,15 +88,14 @@ def main():
         print(f"❌ Error reading CSV: {e}")
         return
 
-    # 2️⃣ TRANSFORM
+    # TRANSFORM
     try:
         print("\n[TRANSFORM] Cleaning and normalizing data...")
 
-        # --- Dimension: Restaurant ---
+        # Dimension: Restaurant
         dim_restaurant = df[['Restaurant ID', 'Restaurant name', 'Subzone', 'City']].copy()
         dim_restaurant.columns = ['restaurant_id', 'restaurant_name', 'subzone', 'city']
 
-        # Xử lý trùng restaurant_id
         for c in ['restaurant_name', 'subzone', 'city']:
             dim_restaurant[c] = dim_restaurant[c].astype(str).str.strip()
 
@@ -49,24 +106,18 @@ def main():
                 .reset_index(drop=True)
         )
 
-        # --- Dimension: Customer Orders ---
+        # Thêm prefix ORD_ cho customer_id (hash SHA256 có 64 chars)
         valid_mask = df["Customer ID"].notna()
         df.loc[valid_mask, "Customer ID"] = "ORD_" + df.loc[valid_mask, "Customer ID"].astype(str)
-        dim_customer_orders = df[['Customer ID']].drop_duplicates()
-        dim_customer_orders.columns = ['customer_id']
 
-        # --- Dimension: Time ---
-        df['Order Placed At'] = pd.to_datetime(df['Order Placed At'], format='%I:%M %p, %B %d %Y', errors='coerce')
-        dim_time = df[['Order Placed At']].drop_duplicates().rename(columns={'Order Placed At': 'order_placed_at'})
-        dim_time['date'] = dim_time['order_placed_at'].dt.date
-        dim_time['time'] = dim_time['order_placed_at'].dt.time
-        dim_time['day'] = dim_time['order_placed_at'].dt.day
-        dim_time['month'] = dim_time['order_placed_at'].dt.month
-        dim_time['year'] = dim_time['order_placed_at'].dt.year
-        dim_time['weekday'] = dim_time['order_placed_at'].dt.day_name()
-        dim_time = dim_time.reset_index(drop=True)
+        # Parse timestamp
+        df['Order Placed At'] = pd.to_datetime(
+            df['Order Placed At'], 
+            format='%I:%M %p, %B %d %Y', 
+            errors='coerce'
+        )
 
-        # --- Fact: Orders ---
+        # Fact: Orders
         fact_orders = df.rename(columns={
             'Order ID': 'order_id',
             'Restaurant ID': 'restaurant_id',
@@ -100,95 +151,125 @@ def main():
             'kpt_duration', 'rider_wait_time', 'order_ready_marked'
         ]]
 
-        print(f"✅ Transformed: {len(fact_orders)} fact rows, {len(dim_restaurant)} restaurants, {len(dim_customer_orders)} customers")
+        # Ép numeric
+        num_cols = [
+            'bill_subtotal','packaging_charges','restaurant_discount_promo','restaurant_discount_flat',
+            'gold_discount','brand_pack_discount','total','restaurant_compensation',
+            'restaurant_penalty','kpt_duration','rider_wait_time'
+        ]
+        for c in num_cols:
+            fact_orders[c] = pd.to_numeric(fact_orders[c], errors='coerce')
+
+        fact_orders['distance'] = fact_orders['distance'].astype(str)
+        fact_orders['items_in_order'] = fact_orders['items_in_order'].astype(str)
+
+        # Loại dòng không có khóa
+        fact_orders.dropna(subset=['order_id','restaurant_id','customer_id','order_placed_at'], inplace=True)
+
+        print(f"✅ Transformed: {len(fact_orders)} orders, {len(dim_restaurant)} restaurants")
+        print(f"   Customer ID sample: {fact_orders['customer_id'].iloc[0]}")
+        print(f"   Customer ID length: {len(fact_orders['customer_id'].iloc[0])}")
 
     except Exception as e:
         print(f"❌ Transform error: {e}")
+        import traceback
+        traceback.print_exc()
         return
 
-    # 3️⃣ LOAD
-    # ép numeric an toàn cho các cột DECIMAL/INT trong fact_orders 
-    num_cols = [
-        'bill_subtotal','packaging_charges','restaurant_discount_promo','restaurant_discount_flat',
-        'gold_discount','brand_pack_discount','total','restaurant_compensation',
-        'restaurant_penalty','kpt_duration','rider_wait_time'
-    ]
-    for c in num_cols:
-        fact_orders[c] = pd.to_numeric(fact_orders[c], errors='coerce')
-
-    # Giữ distance và items_in_order là text
-    fact_orders['distance'] = fact_orders['distance'].astype(str)
-    fact_orders['items_in_order'] = fact_orders['items_in_order'].astype(str)
-
-    # loại dòng không có khóa chính/ngoại cần thiết
-    fact_orders.dropna(subset=['order_id','restaurant_id','customer_id','order_placed_at'], inplace=True)
-
-    # Export staging
-    os.makedirs(STAGING_DIR, exist_ok=True)
-    dim_restaurant.to_csv(f"{STAGING_DIR}/dim_restaurant_staging.csv", index=False)
-    dim_customer_orders.to_csv(f"{STAGING_DIR}/dim_customer_orders_staging.csv", index=False)
-    dim_time.to_csv(f"{STAGING_DIR}/dim_time_staging.csv", index=False)
-    fact_orders.to_csv(f"{STAGING_DIR}/fact_orders_staging.csv", index=False)
-    print(f"💾 Exported 4 staging files to {STAGING_DIR}/")
-    print("🟢 Review staging data before loading to DB.\n")
-
-    # --- LOAD ---
+    # LOAD
     try:
         print("\n[LOAD] Writing to PostgreSQL...")
 
-        # đảm bảo bảng tồn tại
+        # Load dim_restaurant trước
         with engine.begin() as conn:
-            conn.execute(text("""
-                CREATE TABLE IF NOT EXISTS dw.dim_restaurant (
-                    restaurant_id VARCHAR(50) PRIMARY KEY,
-                    restaurant_name VARCHAR(200),
-                    subzone VARCHAR(100),
-                    city VARCHAR(100)
-                );
-                CREATE TABLE IF NOT EXISTS dw.dim_customer_orders (
-                    customer_id VARCHAR(50) PRIMARY KEY
-                );
-                CREATE TABLE IF NOT EXISTS dw.dim_time (
-                    time_key SERIAL PRIMARY KEY,
-                    order_placed_at TIMESTAMP,
-                    date DATE, time TIME, day INT, month INT, year INT, weekday VARCHAR(20)
-                );
-                CREATE TABLE IF NOT EXISTS dw.fact_orders (
-                    order_id VARCHAR(50) PRIMARY KEY,
-                    restaurant_id VARCHAR(50) REFERENCES dw.dim_restaurant(restaurant_id),
-                    customer_id VARCHAR(50) REFERENCES dw.dim_customer_orders(customer_id),
-                    order_placed_at TIMESTAMP,
-                    order_status VARCHAR(50), delivery_type VARCHAR(50),
-                    distance TEXT, items_in_order TEXT, instructions TEXT, discount_construct TEXT,
-                    bill_subtotal DECIMAL(10,2), packaging_charges DECIMAL(10,2),
-                    restaurant_discount_promo DECIMAL(10,2), restaurant_discount_flat DECIMAL(10,2),
-                    gold_discount DECIMAL(10,2), brand_pack_discount DECIMAL(10,2), total DECIMAL(10,2),
-                    cancellation_reason TEXT, restaurant_compensation DECIMAL(10,2),
-                    restaurant_penalty DECIMAL(10,2), kpt_duration DECIMAL(10,2),
-                    rider_wait_time DECIMAL(10,2), order_ready_marked VARCHAR(50)
-                );
-            """))
+            for _, row in dim_restaurant.iterrows():
+                conn.execute(text(f"""
+                    INSERT INTO {SCHEMA_NAME}.dim_restaurant 
+                    (restaurant_id, restaurant_name, subzone, city)
+                    VALUES (:rid, :name, :sub, :city)
+                    ON CONFLICT (restaurant_id) DO UPDATE SET
+                        restaurant_name = EXCLUDED.restaurant_name,
+                        subzone = EXCLUDED.subzone,
+                        city = EXCLUDED.city
+                """), {
+                    "rid": row['restaurant_id'],
+                    "name": row['restaurant_name'],
+                    "sub": row['subzone'],
+                    "city": row['city']
+                })
+        
+        print(f"✅ Loaded {len(dim_restaurant)} restaurants")
 
-        # TRUNCATE sạch trước khi nạp
+        # Load fact_orders với foreign keys
         with engine.begin() as conn:
-            for table in ['fact_orders','dim_time','dim_customer_orders','dim_restaurant']:
-                conn.execute(text(f"TRUNCATE TABLE {SCHEMA_NAME}.{table} CASCADE"))
-                print(f"🧹 Truncated {table}")
+            inserted = 0
+            for _, row in fact_orders.iterrows():
+                try:
+                    # Get or create customer
+                    customer_key = get_or_create_customer(row['customer_id'], conn)
+                    if not customer_key:
+                        continue
+                    
+                    # Get or create time
+                    time_key = get_or_create_time_key(row['order_placed_at'], conn)
+                    
+                    # Insert fact
+                    conn.execute(text(f"""
+                        INSERT INTO {SCHEMA_NAME}.fact_orders 
+                        (order_id, restaurant_id, customer_key, time_key, order_placed_at,
+                         order_status, delivery_type, distance, items_in_order, instructions,
+                         discount_construct, bill_subtotal, packaging_charges,
+                         restaurant_discount_promo, restaurant_discount_flat, gold_discount,
+                         brand_pack_discount, total, cancellation_reason, restaurant_compensation,
+                         restaurant_penalty, kpt_duration, rider_wait_time, order_ready_marked)
+                        VALUES 
+                        (:order_id, :restaurant_id, :customer_key, :time_key, :order_placed_at,
+                         :order_status, :delivery_type, :distance, :items_in_order, :instructions,
+                         :discount_construct, :bill_subtotal, :packaging_charges,
+                         :restaurant_discount_promo, :restaurant_discount_flat, :gold_discount,
+                         :brand_pack_discount, :total, :cancellation_reason, :restaurant_compensation,
+                         :restaurant_penalty, :kpt_duration, :rider_wait_time, :order_ready_marked)
+                    """), {
+                        "order_id": row['order_id'],
+                        "restaurant_id": row['restaurant_id'],
+                        "customer_key": customer_key,
+                        "time_key": time_key,
+                        "order_placed_at": row['order_placed_at'],
+                        "order_status": row['order_status'],
+                        "delivery_type": row['delivery_type'],
+                        "distance": row['distance'],
+                        "items_in_order": row['items_in_order'],
+                        "instructions": row['instructions'],
+                        "discount_construct": row['discount_construct'],
+                        "bill_subtotal": row['bill_subtotal'],
+                        "packaging_charges": row['packaging_charges'],
+                        "restaurant_discount_promo": row['restaurant_discount_promo'],
+                        "restaurant_discount_flat": row['restaurant_discount_flat'],
+                        "gold_discount": row['gold_discount'],
+                        "brand_pack_discount": row['brand_pack_discount'],
+                        "total": row['total'],
+                        "cancellation_reason": row['cancellation_reason'],
+                        "restaurant_compensation": row['restaurant_compensation'],
+                        "restaurant_penalty": row['restaurant_penalty'],
+                        "kpt_duration": row['kpt_duration'],
+                        "rider_wait_time": row['rider_wait_time'],
+                        "order_ready_marked": row['order_ready_marked']
+                    })
+                    inserted += 1
+                    
+                    if inserted % 1000 == 0:
+                        print(f"   Loaded {inserted} orders...")
+                        
+                except Exception as e:
+                    print(f"⚠️  Error loading order {row['order_id']}: {e}")
+                    continue
 
-        # LOAD DIM
-        dim_restaurant.to_sql('dim_restaurant', engine, schema=SCHEMA_NAME, if_exists='append', index=False)
-        dim_customer_orders.to_sql('dim_customer_orders', engine, schema=SCHEMA_NAME, if_exists='append', index=False)
-        dim_time[['order_placed_at','date','time','day','month','year','weekday']].to_sql(
-            'dim_time', engine, schema=SCHEMA_NAME, if_exists='append', index=False
-        )
-
-        # LOAD FACT
-        fact_orders.to_sql('fact_orders', engine, schema=SCHEMA_NAME, if_exists='append', index=False)
-
-        print("\n✅ Loaded all tables successfully!")
+        print(f"\n✅ Loaded {inserted} orders successfully!")
 
     except Exception as e:
         print(f"❌ Load error: {e}")
+        import traceback
+        traceback.print_exc()
         return
 
     print("\n🎯 ETL for Orders completed successfully!\n")

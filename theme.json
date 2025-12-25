@@ -1,0 +1,8 @@
+{
+  "name": "FoodDelivery Dark Modern",
+  "dataColors": ["#00B894","#F6C85F","#0984E3","#FF7675","#6C5CE7","#00CEC9","#E17055"],
+  "background": "#0B132B",
+  "foreground": "#FFFFFF",
+  "tableAccent": "#00B894",
+  "visualStyles": {}
+}

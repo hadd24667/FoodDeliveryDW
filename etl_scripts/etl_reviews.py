@@ -2,6 +2,7 @@ import pandas as pd
 from textblob import TextBlob
 from sqlalchemy import text
 from db_connection import get_engine
+from datetime import datetime
 
 INPUT_FILE = "../source_data/Reviews.csv"
 SCHEMA_NAME = "dw"
@@ -13,6 +14,54 @@ def get_sentiment(text_input):
         return TextBlob(text_input).sentiment.polarity
     except:
         return 0
+
+def get_or_create_reviewer(reviewer_id, user_id, conn):
+    """Lấy reviewer_key hoặc tạo mới, link tới customer nếu có"""
+    # Kiểm tra reviewer đã tồn tại chưa
+    result = conn.execute(text(f"""
+        SELECT reviewer_key FROM {SCHEMA_NAME}.dim_reviewer 
+        WHERE reviewer_id = :reviewer_id
+    """), {"reviewer_id": reviewer_id}).fetchone()
+    
+    if result:
+        return result[0]
+    
+    # Tìm customer_key từ user_id
+    customer_id = f'CUS_PROFILE_{user_id}'  # hoặc format khác tùy data
+    customer_key = conn.execute(text(f"""
+        SELECT customer_key FROM {SCHEMA_NAME}.dim_customer 
+        WHERE customer_id = :customer_id
+    """), {"customer_id": customer_id}).fetchone()
+    
+    # Tạo reviewer mới
+    if customer_key:
+        conn.execute(text(f"""
+            INSERT INTO {SCHEMA_NAME}.dim_reviewer 
+            (reviewer_id, customer_key, first_seen_date, is_active)
+            VALUES (:reviewer_id, :customer_key, :now, TRUE)
+        """), {
+            "reviewer_id": reviewer_id,
+            "customer_key": customer_key[0],
+            "now": datetime.now()
+        })
+    else:
+        # Tạo reviewer không có customer link
+        conn.execute(text(f"""
+            INSERT INTO {SCHEMA_NAME}.dim_reviewer 
+            (reviewer_id, first_seen_date, is_active)
+            VALUES (:reviewer_id, :now, TRUE)
+        """), {
+            "reviewer_id": reviewer_id,
+            "now": datetime.now()
+        })
+    
+    # Lấy key vừa tạo
+    result = conn.execute(text(f"""
+        SELECT reviewer_key FROM {SCHEMA_NAME}.dim_reviewer 
+        WHERE reviewer_id = :reviewer_id
+    """), {"reviewer_id": reviewer_id}).fetchone()
+    
+    return result[0]
 
 def main():
     print("🚀 Starting ETL: Reviews Fact")
@@ -31,49 +80,67 @@ def main():
     # Transform
     df = df[['UserId', 'Score', 'Time', 'Summary']].drop_duplicates()
     df.dropna(subset=['UserId', 'Score', 'Summary'], inplace=True)
-    df['reviewer_id'] = 'REV_' + df['UserId'].astype(str)   # 👈 Đổi user_id → reviewer_id
+    
+    df['reviewer_id'] = 'REV_' + df['UserId'].astype(str)
+    df['user_id'] = df['UserId'].astype(str)
     df['sentiment_score'] = df['Summary'].astype(str).apply(get_sentiment)
-    # Đổi tên cột sang lowercase cho khớp PostgreSQL
+    
+    # Rename columns
     df = df.rename(columns={
-        'UserId': 'user_id',
         'Score': 'score',
         'Time': 'time',
         'Summary': 'summary'
     })
 
-    df = df[['reviewer_id', 'score', 'time', 'summary', 'sentiment_score']]
-
+    df = df[['reviewer_id', 'user_id', 'score', 'time', 'summary', 'sentiment_score']]
 
     df.to_csv("../staging_data/fact_reviews_preview.csv", index=False)
     print("💾 Exported preview: staging_data/fact_reviews_preview.csv")
 
-
-    # -> build dimension + DDL tối thiểu
-    dim_reviewer = df[['reviewer_id']].drop_duplicates()
-
+    # Load
     try:
+        print("\n[LOAD] Writing reviews to PostgreSQL...")
+        
         with engine.begin() as conn:
-            conn.execute(text("""
-                CREATE TABLE IF NOT EXISTS dw.dim_reviewer (
-                reviewer_id VARCHAR(50) PRIMARY KEY
-                );
-                CREATE TABLE IF NOT EXISTS dw.fact_reviews (
-                reviewer_id VARCHAR(50) REFERENCES dw.dim_reviewer(reviewer_id),
-                score INT, time VARCHAR(50), summary TEXT, sentiment_score FLOAT
-                );
-            """))
-
-        # nạp dimension trước
-        with engine.begin() as conn:
-            conn.execute(text(f"TRUNCATE TABLE {SCHEMA_NAME}.fact_reviews CASCADE"))
-            conn.execute(text(f"TRUNCATE TABLE {SCHEMA_NAME}.dim_reviewer CASCADE"))
-        dim_reviewer.to_sql('dim_reviewer', engine, schema=SCHEMA_NAME, if_exists='append', index=False)
-
-        # nạp fact
-        df.to_sql('fact_reviews', engine, schema=SCHEMA_NAME, if_exists='append', index=False)
-        print(f"✅ Loaded {len(df)} rows into fact_reviews")
+            inserted = 0
+            for _, row in df.iterrows():
+                try:
+                    # Get or create reviewer
+                    reviewer_key = get_or_create_reviewer(
+                        row['reviewer_id'], 
+                        row['user_id'], 
+                        conn
+                    )
+                    
+                    # Insert fact
+                    conn.execute(text(f"""
+                        INSERT INTO {SCHEMA_NAME}.fact_reviews 
+                        (reviewer_key, score, time, summary, sentiment_score, created_at)
+                        VALUES 
+                        (:reviewer_key, :score, :time, :summary, :sentiment_score, :created_at)
+                    """), {
+                        "reviewer_key": reviewer_key,
+                        "score": int(row['score']),
+                        "time": str(row['time']),
+                        "summary": row['summary'],
+                        "sentiment_score": float(row['sentiment_score']),
+                        "created_at": datetime.now()
+                    })
+                    inserted += 1
+                    
+                    if inserted % 10000 == 0:
+                        print(f"   Loaded {inserted} reviews...")
+                        
+                except Exception as e:
+                    print(f"⚠️  Error loading review: {e}")
+                    continue
+        
+        print(f"✅ Loaded {inserted} rows into fact_reviews")
+        
     except Exception as e:
         print(f"❌ Load error: {e}")
+        import traceback
+        traceback.print_exc()
 
     print("🎯 Reviews ETL completed.\n")
 

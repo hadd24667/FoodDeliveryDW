@@ -1,6 +1,7 @@
 import pandas as pd
 from sqlalchemy import text
 from db_connection import get_engine
+from datetime import datetime
 
 SCHEMA_NAME = "dw"
 INPUT_FILE = "../source_data/customers.csv"
@@ -8,9 +9,9 @@ INPUT_FILE = "../source_data/customers.csv"
 engine = get_engine()
 
 def main():
-    print("🚀 Starting ETL: Customer Dimension")
+    print("🚀 Starting ETL: Customer Dimension (Master)")
 
-    # Extract
+    # EXTRACT
     try:
         df = pd.read_csv(INPUT_FILE)
         print(f"[EXTRACT] Loaded {len(df)} rows from {INPUT_FILE}")
@@ -21,7 +22,8 @@ def main():
         print(f"❌ Error reading CSV: {e}")
         return
 
-    # Transform
+    # TRANSFORM
+    # Chuẩn hóa tên cột
     df.rename(columns={
         'Age': 'age',
         'Gender': 'gender',
@@ -48,52 +50,170 @@ def main():
         'Influence of rating': 'influence_of_rating'
     }, inplace=True)
 
-    # tạo surrogate id cho dim_customer
-    df['customer_id'] = ['CUS_' + str(i + 1) for i in range(len(df))]
+    # Tạo customer_id
+    df['customer_id'] = 'CUS_PROFILE_' + (df.index + 1).astype(str)
+    df['customer_source'] = 'PROFILE'
 
-    # ép numeric an toàn (không crash), loại bỏ dòng hỏng bắt buộc
+    # Ép numeric an toàn
     numeric_cols = [
-        'age','family_size','restaurant_rating','delivery_rating',
-        'orders_placed','order_value','delivery_time'
+        'age', 'family_size', 'restaurant_rating', 'delivery_rating',
+        'orders_placed', 'order_value', 'delivery_time'
     ]
     for c in numeric_cols:
         df[c] = pd.to_numeric(df[c], errors='coerce')
 
-    # map thang đo đồng ý → số (nếu trống thì để 3 – Neutral)
+    # Map thang đo đồng ý → số (1-5)
     scale_map = {
         'Strongly agree': 5, 'Agree': 4, 'Neutral': 3,
         'Disagree': 2, 'Strongly disagree': 1
     }
-    for col in ['ease_convenience','health_concern','bad_experience','more_offers_discount']:
+    for col in ['ease_convenience', 'health_concern', 'bad_experience', 'more_offers_discount']:
         df[col] = df[col].map(scale_map).fillna(3)
 
-    # boolean chuẩn
-    for col in ['self_cooking','late_delivery','poor_hygiene']:
-        df[col] = df[col].apply(lambda x: str(x).strip().lower() in ['yes','true','1'])
+    # Boolean chuẩn
+    for col in ['self_cooking', 'late_delivery', 'poor_hygiene']:
+        df[col] = df[col].apply(lambda x: str(x).strip().lower() in ['yes', 'true', '1'])
 
-    # bắt buộc các cột numeric tối thiểu phải có (loại dòng bẩn)
-    df.dropna(subset=['age','family_size','restaurant_rating','delivery_rating','orders_placed','order_value'], inplace=True)
+    # Loại bỏ dòng không đủ thông tin
+    df.dropna(subset=['age', 'family_size', 'restaurant_rating', 'delivery_rating', 
+                      'orders_placed', 'order_value'], inplace=True)
 
-    # ép về int thật sự cho các cột INT sau khi đã dropna
-    int_cols = ['age','family_size','restaurant_rating','delivery_rating','orders_placed','order_value']
+    # Ép về int cho các cột INT (trừ order_value - giữ là float vì sẽ cast sang BIGINT)
+    int_cols = ['age', 'family_size', 'restaurant_rating', 'delivery_rating', 'orders_placed']
     for c in int_cols:
         df[c] = df[c].astype(int)
+    
+    # order_value giữ float, sẽ convert sang BIGINT khi insert
+    df['order_value'] = df['order_value'].fillna(0).astype('int64')  # pandas int64
+    
+    # delivery_time cũng để int
+    df['delivery_time'] = df['delivery_time'].fillna(0).astype(int)
 
+    # Metadata
+    df['first_seen_date'] = datetime.now()
+    df['last_updated'] = datetime.now()
+    df['is_active'] = True
 
-    # Sau khi hoàn tất chuẩn hoá df
+    # Select columns theo schema mới
+    columns_order = [
+        'customer_id', 'customer_source',
+        'age', 'gender', 'marital_status', 'occupation', 'education', 'family_size',
+        'restaurant_rating', 'delivery_rating', 'orders_placed', 'delivery_time', 'order_value',
+        'medium_used', 'meal_category', 'preference', 'max_wait_time', 'influence_of_rating',
+        'ease_convenience', 'health_concern', 'bad_experience', 'more_offers_discount',
+        'self_cooking', 'late_delivery', 'poor_hygiene',
+        'first_seen_date', 'last_updated', 'is_active'
+    ]
+    
+    df = df[columns_order]
+
+    # Export preview
     df.to_csv("../staging_data/dim_customer_preview.csv", index=False)
     print("💾 Exported preview: staging_data/dim_customer_preview.csv")
 
-
-
-    # Load
+    # LOAD
     try:
+        # UPSERT logic
         with engine.begin() as conn:
-            conn.execute(text(f"TRUNCATE TABLE {SCHEMA_NAME}.dim_customer CASCADE"))
-        df.to_sql('dim_customer', engine, schema=SCHEMA_NAME, if_exists='append', index=False)
-        print(f"✅ Loaded {len(df)} rows into dim_customer")
+            inserted = 0
+            updated = 0
+            
+            for _, row in df.iterrows():
+                # Check if exists
+                exists = conn.execute(text(f"""
+                    SELECT customer_key FROM {SCHEMA_NAME}.dim_customer 
+                    WHERE customer_id = :customer_id
+                """), {"customer_id": row['customer_id']}).fetchone()
+                
+                if exists:
+                    # Update
+                    conn.execute(text(f"""
+                        UPDATE {SCHEMA_NAME}.dim_customer SET
+                            age = :age,
+                            gender = :gender,
+                            marital_status = :marital_status,
+                            occupation = :occupation,
+                            education = :education,
+                            family_size = :family_size,
+                            restaurant_rating = :restaurant_rating,
+                            delivery_rating = :delivery_rating,
+                            orders_placed = :orders_placed,
+                            delivery_time = :delivery_time,
+                            order_value = :order_value,
+                            last_updated = :last_updated
+                        WHERE customer_id = :customer_id
+                    """), {
+                        "customer_id": row['customer_id'],
+                        "age": int(row['age']),
+                        "gender": row['gender'],
+                        "marital_status": row['marital_status'],
+                        "occupation": row['occupation'],
+                        "education": row['education'],
+                        "family_size": int(row['family_size']),
+                        "restaurant_rating": int(row['restaurant_rating']),
+                        "delivery_rating": int(row['delivery_rating']),
+                        "orders_placed": int(row['orders_placed']),
+                        "delivery_time": int(row['delivery_time']),
+                        "order_value": int(row['order_value']),
+                        "last_updated": row['last_updated']
+                    })
+                    updated += 1
+                else:
+                    # Insert
+                    conn.execute(text(f"""
+                        INSERT INTO {SCHEMA_NAME}.dim_customer 
+                        (customer_id, customer_source, age, gender, marital_status, occupation, 
+                         education, family_size, restaurant_rating, delivery_rating, orders_placed, 
+                         delivery_time, order_value, medium_used, meal_category, preference, 
+                         max_wait_time, influence_of_rating, ease_convenience, health_concern, 
+                         bad_experience, more_offers_discount, self_cooking, late_delivery, 
+                         poor_hygiene, first_seen_date, last_updated, is_active)
+                        VALUES 
+                        (:customer_id, :customer_source, :age, :gender, :marital_status, :occupation,
+                         :education, :family_size, :restaurant_rating, :delivery_rating, :orders_placed,
+                         :delivery_time, :order_value, :medium_used, :meal_category, :preference,
+                         :max_wait_time, :influence_of_rating, :ease_convenience, :health_concern,
+                         :bad_experience, :more_offers_discount, :self_cooking, :late_delivery,
+                         :poor_hygiene, :first_seen_date, :last_updated, :is_active)
+                    """), {
+                        "customer_id": row['customer_id'],
+                        "customer_source": row['customer_source'],
+                        "age": int(row['age']),
+                        "gender": row['gender'],
+                        "marital_status": row['marital_status'],
+                        "occupation": row['occupation'],
+                        "education": row['education'],
+                        "family_size": int(row['family_size']),
+                        "restaurant_rating": int(row['restaurant_rating']),
+                        "delivery_rating": int(row['delivery_rating']),
+                        "orders_placed": int(row['orders_placed']),
+                        "delivery_time": int(row['delivery_time']),
+                        "order_value": int(row['order_value']),
+                        "medium_used": row['medium_used'],
+                        "meal_category": row['meal_category'],
+                        "preference": row['preference'],
+                        "max_wait_time": row['max_wait_time'],
+                        "influence_of_rating": row['influence_of_rating'],
+                        "ease_convenience": int(row['ease_convenience']),
+                        "health_concern": int(row['health_concern']),
+                        "bad_experience": int(row['bad_experience']),
+                        "more_offers_discount": int(row['more_offers_discount']),
+                        "self_cooking": bool(row['self_cooking']),
+                        "late_delivery": bool(row['late_delivery']),
+                        "poor_hygiene": bool(row['poor_hygiene']),
+                        "first_seen_date": row['first_seen_date'],
+                        "last_updated": row['last_updated'],
+                        "is_active": bool(row['is_active'])
+                    })
+                    inserted += 1
+        
+        print(f"✅ Inserted {inserted} customers, Updated {updated} customers")
+        
     except Exception as e:
         print(f"❌ Load error: {e}")
+        import traceback
+        traceback.print_exc()
+        return
 
     print("🎯 Customer ETL completed.\n")
 

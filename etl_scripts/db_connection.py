@@ -4,11 +4,11 @@ import psycopg2
 
 # --- Cấu hình kết nối PostgreSQL (chỉ sửa 1 lần ở đây) ---
 DB_CONFIG = {
-    "USER": "postgres",
-    "PASSWORD": "12345678",
+    "USER": "admin",
+    "PASSWORD": "123456",
     "HOST": "localhost",
     "PORT": "5432",
-    "NAME": "food_delivery_dw"
+    "NAME": "final_dw"
 }
 
 # --- Tạo SQLAlchemy engine (cho pandas.to_sql, etc.) ---

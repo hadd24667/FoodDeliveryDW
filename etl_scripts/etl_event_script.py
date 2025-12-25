@@ -1,115 +1,79 @@
 import pandas as pd
 from sqlalchemy import text
-import time
 from db_connection import get_engine
+from datetime import datetime
 
-# --- Config ---
 INPUT_FILE = "../source_data/ecommerce_clickstream_transactions.csv"
 SCHEMA_NAME = "dw"
 
-# --- Kết nối PostgreSQL duy nhất ---
 engine = get_engine()
 
-# =====================================================
-# 1. CREATE DIM_USER
-# =====================================================
-def create_dim_user(df):
-    unique_users = df[['UserID']].drop_duplicates().reset_index(drop=True)
-    unique_users['user_sk'] = 'CLK_U' + (unique_users.index + 1).astype(str)
+def get_or_create_customer(customer_id, conn):
+    """Lấy customer_key hoặc tạo mới nếu chưa có"""
+    result = conn.execute(text(f"""
+        SELECT customer_key FROM {SCHEMA_NAME}.dim_customer 
+        WHERE customer_id = :customer_id
+    """), {"customer_id": customer_id}).fetchone()
+    
+    if result:
+        return result[0]
+    
+    # Tạo customer mới với thông tin tối thiểu
+    conn.execute(text(f"""
+        INSERT INTO {SCHEMA_NAME}.dim_customer 
+        (customer_id, customer_source, first_seen_date, last_updated, is_active)
+        VALUES (:customer_id, 'EVENT', :now, :now, TRUE)
+    """), {"customer_id": customer_id, "now": datetime.now()})
+    
+    result = conn.execute(text(f"""
+        SELECT customer_key FROM {SCHEMA_NAME}.dim_customer 
+        WHERE customer_id = :customer_id
+    """), {"customer_id": customer_id}).fetchone()
+    
+    return result[0]
 
-    dim_user = unique_users[['user_sk', 'UserID']].rename(columns={'UserID': 'user_id'})
-    print(f"✅ Created dim_user: {len(dim_user)} unique users")
-    return dim_user
+def get_or_create_product(product_id, conn):
+    """Lấy product_key hoặc tạo mới"""
+    if pd.isna(product_id) or product_id == 'nan':
+        return None
+        
+    result = conn.execute(text(f"""
+        SELECT product_key FROM {SCHEMA_NAME}.dim_product 
+        WHERE product_id = :product_id
+    """), {"product_id": product_id}).fetchone()
+    
+    if result:
+        return result[0]
+    
+    conn.execute(text(f"""
+        INSERT INTO {SCHEMA_NAME}.dim_product 
+        (product_id, first_seen_date, last_updated, is_active)
+        VALUES (:product_id, :now, :now, TRUE)
+    """), {"product_id": product_id, "now": datetime.now()})
+    
+    result = conn.execute(text(f"""
+        SELECT product_key FROM {SCHEMA_NAME}.dim_product 
+        WHERE product_id = :product_id
+    """), {"product_id": product_id}).fetchone()
+    
+    return result[0]
 
-
-# =====================================================
-# 2. TRANSFORM FACT_APP_EVENTS
-# =====================================================
-def transform_fact_events(df, dim_user):
-    # Ép kiểu ID về string để merge an toàn
-    df['UserID'] = df['UserID'].astype(str)
-    dim_user['user_id'] = dim_user['user_id'].astype(str)
-
-    df_clean = df.merge(dim_user, left_on='UserID', right_on='user_id', how='left')
-    df_clean = df_clean.drop(columns=['UserID', 'user_id'])  # 🔥 chỉ còn user_id, không còn userid
-
-    column_mapping = {
-        'SessionID': 'sessionid',
-        'Timestamp': 'timestamp',
-        'EventType': 'event_name',
-        'ProductID': 'productid',
-        'Amount': 'amount',
-        'Outcome': 'outcome'
-    }
-
-    df_clean = df_clean.rename(columns=column_mapping)
-
-    # Chuẩn hoá dữ liệu
-    numeric_cols = ['sessionid', 'amount']
-    for col in numeric_cols:
-        if col in df_clean.columns:
-            df_clean[col] = pd.to_numeric(df_clean[col], errors='coerce')
-
-    text_cols = ['event_name', 'productid', 'outcome']
-    for col in text_cols:
-        if col in df_clean.columns:
-            df_clean[col] = df_clean[col].astype(str).str.strip()
-            df_clean[col] = df_clean[col].replace('nan', None)
-
-    column_order = ['user_sk', 'sessionid', 'timestamp', 'event_name', 'productid', 'amount', 'outcome']
-    df_clean = df_clean[column_order]
-
-    print(f"✅ Transformed fact_app_events: {len(df_clean)} rows")
-    return df_clean
-
-
-# =====================================================
-# 3. LOAD TO POSTGRESQL
-# =====================================================
-def load_dimension(df, table_name):
+def get_date_key(timestamp):
+    """Tạo date_key từ timestamp"""
+    if pd.isna(timestamp):
+        return None
     try:
-        with engine.begin() as conn:
-            conn.execute(text(f"TRUNCATE TABLE {SCHEMA_NAME}.{table_name} CASCADE"))
-        print(f"🧹 Truncated {table_name}")
-    except Exception as e:
-        print(f"⚠️  Warning: Could not truncate {table_name}: {e}")
+        dt = pd.to_datetime(timestamp)
+        return int(dt.strftime('%Y%m%d'))
+    except:
+        return None
 
-    start = time.time()
-    df.to_sql(
-        name=table_name,
-        con=engine,
-        schema=SCHEMA_NAME,
-        if_exists='append',
-        index=False,
-        chunksize=1000,
-        method='multi'
-    )
-    elapsed = time.time() - start
-    print(f"⬆️  Loaded {len(df)} rows into {table_name} in {elapsed:.2f}s")
-
-
-def load_fact(df, table_name):
-    start = time.time()
-    df.to_sql(
-        name=table_name,
-        con=engine,
-        schema=SCHEMA_NAME,
-        if_exists='append',
-        index=False,
-        chunksize=5000,
-        method='multi'
-    )
-    elapsed = time.time() - start
-    return elapsed
-
-
-# =====================================================
-# 4. MAIN ETL
-# =====================================================
 def main():
-    print("🚀 Starting ETL: Event Data\n")
+    print("🚀 Starting ETL: App Events Fact")
 
-    # Extract
+    # ==========================================
+    # EXTRACT
+    # ==========================================
     try:
         df = pd.read_csv(INPUT_FILE)
         print(f"[EXTRACT] Loaded {len(df)} rows from {INPUT_FILE}")
@@ -120,53 +84,192 @@ def main():
         print(f"❌ Error reading CSV: {e}")
         return
 
-    # Transform
+    # ==========================================
+    # TRANSFORM
+    # ==========================================
     try:
-        dim_user = create_dim_user(df)
-        fact_events = transform_fact_events(df, dim_user)
+        # Tạo customer_id
+        df['customer_id'] = 'CUS_EVENT_' + df['UserID'].astype(str)
+
+        # Parse timestamp
+        df['event_timestamp'] = pd.to_datetime(df['Timestamp'], errors='coerce')
+        df['date_key'] = df['event_timestamp'].apply(get_date_key)
+
+        # Tạo event_id unique
+        df['event_id'] = 'EVT_' + (df.index + 1).astype(str)
+
+        # Chuẩn hóa dữ liệu
+        df['SessionID'] = pd.to_numeric(df['SessionID'], errors='coerce')
+        df['Amount'] = pd.to_numeric(df['Amount'], errors='coerce').fillna(0)
+
+        # Clean product_id
+        df['ProductID'] = df['ProductID'].astype(str).str.strip()
+        df.loc[df['ProductID'] == 'nan', 'ProductID'] = None
+
+        # Clean event names
+        df['EventType'] = df['EventType'].astype(str).str.strip()
+        df['Outcome'] = df['Outcome'].astype(str).str.strip()
+        df.loc[df['Outcome'] == 'nan', 'Outcome'] = None
+
+        # Rename columns
+        fact_events = df.rename(columns={
+            'SessionID': 'session_id',
+            'EventType': 'event_name',
+            'ProductID': 'product_id',
+            'Amount': 'amount',
+            'Outcome': 'outcome'
+        })
+
+        # Select final columns
+        fact_events = fact_events[[
+            'customer_id', 'product_id', 'session_id', 'event_id',
+            'event_timestamp', 'date_key', 'event_name', 'amount', 'outcome'
+        ]]
+
+        # Loại bỏ dòng thiếu thông tin quan trọng
+        fact_events.dropna(subset=['customer_id', 'event_timestamp'], inplace=True)
+
+        # Export preview
+        fact_events.to_csv("../staging_data/fact_app_events_preview.csv", index=False)
+        print("💾 Exported preview: staging_data/fact_app_events_preview.csv")
+
+        print(f"✅ Transformed: {len(fact_events)} event rows")
+
     except Exception as e:
         print(f"❌ Transform error: {e}")
+        import traceback
+        traceback.print_exc()
         return
-    
-    dim_user.to_csv("../staging_data/dim_user_preview.csv", index=False)
-    fact_events.to_csv("../staging_data/fact_app_events_preview.csv", index=False)
-    print("💾 Exported preview CSVs to staging_data/")
 
-    # Load
+    # ==========================================
+    # LOAD
+    # ==========================================
     try:
-        print("\n[LOAD] Writing to PostgreSQL...")
-        load_dimension(dim_user, "dim_user")
-        elapsed = load_fact(fact_events, "fact_app_events")
+        # Tạo bảng nếu chưa tồn tại
+        with engine.begin() as conn:
+            conn.execute(text("""
+                CREATE TABLE IF NOT EXISTS dw.dim_customer (
+                    customer_key SERIAL PRIMARY KEY,
+                    customer_id VARCHAR(100) UNIQUE NOT NULL,
+                    customer_source VARCHAR(20),
+                    first_seen_date TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                    last_updated TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                    is_active BOOLEAN DEFAULT TRUE
+                );
 
-        with engine.connect() as conn:
-            dim_count = conn.execute(text(f"SELECT COUNT(*) FROM {SCHEMA_NAME}.dim_user")).scalar()
-            fact_count = conn.execute(text(f"SELECT COUNT(*) FROM {SCHEMA_NAME}.fact_app_events")).scalar()
+                CREATE TABLE IF NOT EXISTS dw.dim_product (
+                    product_key SERIAL PRIMARY KEY,
+                    product_id VARCHAR(100) UNIQUE NOT NULL,
+                    product_name VARCHAR(200),
+                    product_category VARCHAR(100),
+                    first_seen_date TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                    last_updated TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                    is_active BOOLEAN DEFAULT TRUE
+                );
 
-        print(f"\n✅ Load completed: {fact_count} fact rows, {dim_count} dim rows in {elapsed:.2f}s")
+                CREATE TABLE IF NOT EXISTS dw.dim_date (
+                    date_key INT PRIMARY KEY,
+                    full_date DATE NOT NULL,
+                    day_of_week INT,
+                    day_name VARCHAR(10),
+                    day_of_month INT,
+                    month INT,
+                    month_name VARCHAR(10),
+                    quarter INT,
+                    year INT,
+                    is_weekend BOOLEAN
+                );
+
+                CREATE TABLE IF NOT EXISTS dw.fact_app_events (
+                    event_key BIGSERIAL PRIMARY KEY,
+                    customer_key INT REFERENCES dw.dim_customer(customer_key),
+                    product_key INT REFERENCES dw.dim_product(product_key),
+                    date_key INT REFERENCES dw.dim_date(date_key),
+                    session_id VARCHAR(100),
+                    event_id VARCHAR(100),
+                    event_timestamp TIMESTAMP,
+                    event_name VARCHAR(100),
+                    amount DECIMAL(10,2),
+                    quantity INT,
+                    outcome VARCHAR(100),
+                    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_events_customer ON dw.fact_app_events(customer_key);
+                CREATE INDEX IF NOT EXISTS idx_events_product ON dw.fact_app_events(product_key);
+                CREATE INDEX IF NOT EXISTS idx_events_date ON dw.fact_app_events(date_key);
+                CREATE INDEX IF NOT EXISTS idx_events_session ON dw.fact_app_events(session_id);
+            """))
+
+        # Load fact_app_events với foreign keys
+        with engine.begin() as conn:
+            inserted = 0
+            for _, row in fact_events.iterrows():
+                try:
+                    # Get or create customer
+                    customer_key = get_or_create_customer(row['customer_id'], conn)
+                    
+                    # Get or create product
+                    product_key = get_or_create_product(row['product_id'], conn)
+
+                    # Populate dim_date if needed
+                    if not pd.isna(row['date_key']) and not pd.isna(row['event_timestamp']):
+                        conn.execute(text(f"""
+                            INSERT INTO {SCHEMA_NAME}.dim_date 
+                            (date_key, full_date, day_of_week, day_name, day_of_month, 
+                             month, month_name, quarter, year, is_weekend)
+                            VALUES 
+                            (:date_key, :full_date, :day_of_week, :day_name, :day_of_month,
+                             :month, :month_name, :quarter, :year, :is_weekend)
+                            ON CONFLICT (date_key) DO NOTHING
+                        """), {
+                            "date_key": row['date_key'],
+                            "full_date": row['event_timestamp'].date(),
+                            "day_of_week": row['event_timestamp'].dayofweek,
+                            "day_name": row['event_timestamp'].strftime('%A'),
+                            "day_of_month": row['event_timestamp'].day,
+                            "month": row['event_timestamp'].month,
+                            "month_name": row['event_timestamp'].strftime('%B'),
+                            "quarter": (row['event_timestamp'].month - 1) // 3 + 1,
+                            "year": row['event_timestamp'].year,
+                            "is_weekend": row['event_timestamp'].dayofweek >= 5
+                        })
+
+                    # Insert fact
+                    conn.execute(text(f"""
+                        INSERT INTO {SCHEMA_NAME}.fact_app_events 
+                        (customer_key, product_key, date_key, session_id, event_id,
+                         event_timestamp, event_name, amount, outcome, created_at)
+                        VALUES 
+                        (:customer_key, :product_key, :date_key, :session_id, :event_id,
+                         :event_timestamp, :event_name, :amount, :outcome, :created_at)
+                    """), {
+                        "customer_key": customer_key,
+                        "product_key": product_key,
+                        "date_key": row['date_key'],
+                        "session_id": str(row['session_id']) if not pd.isna(row['session_id']) else None,
+                        "event_id": row['event_id'],
+                        "event_timestamp": row['event_timestamp'],
+                        "event_name": row['event_name'],
+                        "amount": float(row['amount']),
+                        "outcome": row['outcome'],
+                        "created_at": datetime.now()
+                    })
+                    inserted += 1
+                    
+                except Exception as e:
+                    print(f"⚠️  Error loading event {row['event_id']}: {e}")
+                    continue
+
+        print(f"✅ Loaded {inserted} rows into fact_app_events")
+
     except Exception as e:
         print(f"❌ Load error: {e}")
-        print("""
-Make sure these tables exist:
-
-CREATE TABLE public.dim_user (
-    user_sk VARCHAR(50) PRIMARY KEY,
-    user_id VARCHAR(50) NOT NULL
-);
-
-CREATE TABLE public.fact_app_events (
-    user_sk VARCHAR(50) REFERENCES dim_user(user_sk),
-    sessionid INTEGER,
-    timestamp VARCHAR(50),
-    event_name VARCHAR(100),
-    productid VARCHAR(100),
-    amount DECIMAL(10,2),
-    outcome VARCHAR(100)
-);
-""")
+        import traceback
+        traceback.print_exc()
         return
 
-    print("\n🎯 ETL completed successfully!")
-
+    print("🎯 App Events ETL completed.\n")
 
 if __name__ == "__main__":
     main()
